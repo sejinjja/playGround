@@ -1,0 +1,527 @@
+name: Four-Pod ARM64 images
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/four-pod-lab.yml']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Export official ARM64 images
+        run: |
+          mkdir four-pod-lab
+          cd four-pod-lab
+          images=(node:22-alpine mysql:8.4 redis:7-alpine nginx:stable-alpine)
+          for img in "${images[@]}"; do
+            docker pull --platform linux/arm64 "$img"
+            test "$(docker inspect --format '{{.Architecture}}' "$img")" = arm64
+          done
+          docker save "${images[@]}" | gzip -1 > images.tar.gz
+          sha256sum images.tar.gz > SHA256SUMS
+      - name: Package setup and editable proxy config
+        working-directory: four-pod-lab
+        run: |
+          cat > apply.sh <<'LAB_FILE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          [[ -s server.cjs ]] || { echo '이 폴더에 직접 작성한 server.cjs를 저장하세요 (0.0.0.0:3000).'; exit 1; }
+          ctx=${LAB_CONTEXT:-rancher-desktop}
+          kubectl_bin=${KUBECTL:-kubectl}
+          if [[ -z ${KUBECTL:-} && -x "$HOME/.local/bin/kubectl" ]]; then kubectl_bin="$HOME/.local/bin/kubectl"; fi
+          k() { "$kubectl_bin" --context "$ctx" "$@"; }
+          ns=four-pod-lab
+          k create namespace "$ns" --dry-run=client -o yaml | k apply -f -
+          if ! k -n "$ns" get secret lab-db >/dev/null 2>&1; then
+            openssl rand -hex 24 | tr -d '\n' | k -n "$ns" create secret generic lab-db --from-file=password=/dev/stdin
+          fi
+          for pair in node-code:server.cjs nginx-conf:default.conf; do
+            k -n "$ns" create configmap "${pair%:*}" --from-file="${pair#*:}" --dry-run=client -o yaml | k apply -f -
+          done
+          k apply -f stack.json
+          k -n "$ns" rollout restart deployment/node deployment/nginx
+          for app in mysql redis node nginx; do k -n "$ns" rollout status "deployment/$app" --timeout=5m; done
+          k -n "$ns" get pods,svc
+          LAB_FILE
+          cat > stack.json <<'LAB_FILE'
+          {
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [
+              {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                  "name": "mysql-data",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "accessModes": [
+                    "ReadWriteOnce"
+                  ],
+                  "resources": {
+                    "requests": {
+                      "storage": "1Gi"
+                    }
+                  }
+                }
+              },
+              {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                  "name": "mysql",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "selector": {
+                    "app": "mysql"
+                  },
+                  "ports": [
+                    {
+                      "port": 3306,
+                      "targetPort": 3306
+                    }
+                  ]
+                }
+              },
+              {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                  "name": "mysql",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "replicas": 1,
+                  "strategy": {
+                    "type": "Recreate"
+                  },
+                  "selector": {
+                    "matchLabels": {
+                      "app": "mysql"
+                    }
+                  },
+                  "template": {
+                    "metadata": {
+                      "labels": {
+                        "app": "mysql"
+                      }
+                    },
+                    "spec": {
+                      "containers": [
+                        {
+                          "name": "mysql",
+                          "image": "mysql:8.4",
+                          "imagePullPolicy": "Never",
+                          "ports": [
+                            {
+                              "containerPort": 3306
+                            }
+                          ],
+                          "readinessProbe": {
+                            "tcpSocket": {
+                              "port": 3306
+                            },
+                            "periodSeconds": 3
+                          },
+                          "volumeMounts": [
+                            {
+                              "name": "data",
+                              "mountPath": "/var/lib/mysql",
+                              "readOnly": false
+                            }
+                          ],
+                          "env": [
+                            {
+                              "name": "MYSQL_DATABASE",
+                              "value": "lab"
+                            },
+                            {
+                              "name": "MYSQL_USER",
+                              "value": "lab"
+                            },
+                            {
+                              "name": "MYSQL_RANDOM_ROOT_PASSWORD",
+                              "value": "yes"
+                            },
+                            {
+                              "name": "MYSQL_PASSWORD",
+                              "valueFrom": {
+                                "secretKeyRef": {
+                                  "name": "lab-db",
+                                  "key": "password"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ],
+                      "volumes": [
+                        {
+                          "name": "data",
+                          "persistentVolumeClaim": {
+                            "claimName": "mysql-data"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                  "name": "redis-data",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "accessModes": [
+                    "ReadWriteOnce"
+                  ],
+                  "resources": {
+                    "requests": {
+                      "storage": "1Gi"
+                    }
+                  }
+                }
+              },
+              {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                  "name": "redis",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "selector": {
+                    "app": "redis"
+                  },
+                  "ports": [
+                    {
+                      "port": 6379,
+                      "targetPort": 6379
+                    }
+                  ]
+                }
+              },
+              {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                  "name": "redis",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "replicas": 1,
+                  "strategy": {
+                    "type": "Recreate"
+                  },
+                  "selector": {
+                    "matchLabels": {
+                      "app": "redis"
+                    }
+                  },
+                  "template": {
+                    "metadata": {
+                      "labels": {
+                        "app": "redis"
+                      }
+                    },
+                    "spec": {
+                      "containers": [
+                        {
+                          "name": "redis",
+                          "image": "redis:7-alpine",
+                          "imagePullPolicy": "Never",
+                          "ports": [
+                            {
+                              "containerPort": 6379
+                            }
+                          ],
+                          "readinessProbe": {
+                            "tcpSocket": {
+                              "port": 6379
+                            },
+                            "periodSeconds": 3
+                          },
+                          "volumeMounts": [
+                            {
+                              "name": "data",
+                              "mountPath": "/data",
+                              "readOnly": false
+                            }
+                          ],
+                          "args": [
+                            "redis-server",
+                            "--appendonly",
+                            "yes"
+                          ]
+                        }
+                      ],
+                      "volumes": [
+                        {
+                          "name": "data",
+                          "persistentVolumeClaim": {
+                            "claimName": "redis-data"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                  "name": "node",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "selector": {
+                    "app": "node"
+                  },
+                  "ports": [
+                    {
+                      "port": 3000,
+                      "targetPort": 3000
+                    }
+                  ]
+                }
+              },
+              {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                  "name": "node",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "replicas": 1,
+                  "strategy": {
+                    "type": "Recreate"
+                  },
+                  "selector": {
+                    "matchLabels": {
+                      "app": "node"
+                    }
+                  },
+                  "template": {
+                    "metadata": {
+                      "labels": {
+                        "app": "node"
+                      }
+                    },
+                    "spec": {
+                      "containers": [
+                        {
+                          "name": "node",
+                          "image": "node:22-alpine",
+                          "imagePullPolicy": "Never",
+                          "ports": [
+                            {
+                              "containerPort": 3000
+                            }
+                          ],
+                          "readinessProbe": {
+                            "tcpSocket": {
+                              "port": 3000
+                            },
+                            "periodSeconds": 3
+                          },
+                          "volumeMounts": [
+                            {
+                              "name": "code",
+                              "mountPath": "/app",
+                              "readOnly": true
+                            }
+                          ],
+                          "workingDir": "/app",
+                          "command": [
+                            "node",
+                            "server.cjs"
+                          ],
+                          "env": [
+                            {
+                              "name": "PORT",
+                              "value": "3000"
+                            },
+                            {
+                              "name": "MYSQL_HOST",
+                              "value": "mysql"
+                            },
+                            {
+                              "name": "MYSQL_PORT",
+                              "value": "3306"
+                            },
+                            {
+                              "name": "MYSQL_DATABASE",
+                              "value": "lab"
+                            },
+                            {
+                              "name": "MYSQL_USER",
+                              "value": "lab"
+                            },
+                            {
+                              "name": "REDIS_URL",
+                              "value": "redis://redis:6379"
+                            },
+                            {
+                              "name": "MYSQL_PASSWORD",
+                              "valueFrom": {
+                                "secretKeyRef": {
+                                  "name": "lab-db",
+                                  "key": "password"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ],
+                      "volumes": [
+                        {
+                          "name": "code",
+                          "configMap": {
+                            "name": "node-code"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                  "name": "nginx",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "selector": {
+                    "app": "nginx"
+                  },
+                  "ports": [
+                    {
+                      "port": 80,
+                      "targetPort": 80
+                    }
+                  ]
+                }
+              },
+              {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                  "name": "nginx",
+                  "namespace": "four-pod-lab"
+                },
+                "spec": {
+                  "replicas": 1,
+                  "strategy": {
+                    "type": "Recreate"
+                  },
+                  "selector": {
+                    "matchLabels": {
+                      "app": "nginx"
+                    }
+                  },
+                  "template": {
+                    "metadata": {
+                      "labels": {
+                        "app": "nginx"
+                      }
+                    },
+                    "spec": {
+                      "containers": [
+                        {
+                          "name": "nginx",
+                          "image": "nginx:stable-alpine",
+                          "imagePullPolicy": "Never",
+                          "ports": [
+                            {
+                              "containerPort": 80
+                            }
+                          ],
+                          "readinessProbe": {
+                            "tcpSocket": {
+                              "port": 80
+                            },
+                            "periodSeconds": 3
+                          },
+                          "volumeMounts": [
+                            {
+                              "name": "conf",
+                              "mountPath": "/etc/nginx/conf.d",
+                              "readOnly": true
+                            }
+                          ]
+                        }
+                      ],
+                      "volumes": [
+                        {
+                          "name": "conf",
+                          "configMap": {
+                            "name": "nginx-conf"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+          LAB_FILE
+          cat > default.conf <<'LAB_FILE'
+          server {
+              listen 80;
+              location / {
+                  proxy_pass http://node:3000;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
+          }
+          LAB_FILE
+          cd ..
+          tar -cf four-pod-lab-arm64.tar four-pod-lab
+      - name: Verify four Pods and Service DNS on Kubernetes
+        run: |
+          kind create cluster --name smoke --wait 3m
+          kind load docker-image --name smoke node:22-alpine mysql:8.4 redis:7-alpine nginx:stable-alpine
+          cd four-pod-lab
+          cat > server.cjs <<'JS'
+          const net = require('node:net');
+          const http = require('node:http');
+          function read(host, port, msg) {
+            return new Promise((resolve, reject) => {
+              const sock = net.connect(port, host, () => { if (msg) sock.write(msg); });
+              sock.on('error', reject);
+              sock.setTimeout(3000, () => sock.destroy(new Error('timeout')));
+              sock.once('data', buf => { sock.destroy(); resolve(buf); });
+            });
+          }
+          http.createServer(async (_,res) => {
+            try {
+              const greeting = await read('mysql',3306);
+              const pong = await read('redis',6379,'PING\r\n');
+              if (greeting[4] !== 10 || !pong.toString().includes('PONG')) throw Error();
+              res.end('mysql-redis-ok');
+            } catch { res.writeHead(503).end(); }
+          }).listen(3000,'0.0.0.0');
+          JS
+          LAB_CONTEXT=kind-smoke bash apply.sh
+          kubectl -n four-pod-lab port-forward svc/nginx 13100:80 > /tmp/forward.log 2>&1 &
+          curl --retry 15 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:13100 | grep -Fx mysql-redis-ok
+          test "$(kubectl -n four-pod-lab get pods --no-headers | wc -l)" -eq 4
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "four-pod-arm64-${GITHUB_SHA::8}" --target "$GITHUB_SHA" --title 'ARM64 four-Pod lab · Node, Nginx, MySQL, Redis' --notes 'Four stock images. Supply your own server.cjs. The full kit contains the same images, Kubernetes manifests, editable Nginx config, and apply.sh.' four-pod-lab-arm64.tar four-pod-lab/images.tar.gz four-pod-lab/SHA256SUMS
